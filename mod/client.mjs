@@ -324,13 +324,24 @@ function chunkLine(displayWords, rowCount, seed) {
   return rows;
 }
 
-function buildLayout(line, displayWords, intensity, staggerMin, staggerMax, containerH, seed) {
+// 行数由「本行字数」决定，不再由容器高度决定：同一个模组在游戏窗口、网页预览、
+// 不同分辨率下排出来的形态一致。容器高度只作为安全上限，防止极端长句排到框外。
+const CHARS_PER_ROW = 2;
+const ROWS_HARD_CAP = 8;
+function rowsForLine(totalGraphemes, wordCount, containerH, containerW) {
+  const fs = clamp(Math.max(containerW, 1) * 0.055, 40, 72);
+  const pitch = fs * 1.12 + 26;
+  const capByHeight = Math.max(1, Math.floor((Math.max(containerH, 1) * 0.66) / pitch));
+  const byChars = Math.ceil(totalGraphemes / CHARS_PER_ROW);
+  return clamp(Math.min(byChars, wordCount || 1, capByHeight), 1, ROWS_HARD_CAP);
+}
+
+function buildLayout(line, displayWords, intensity, staggerMin, staggerMax, containerH, seed, containerW) {
   const totalGraphemes = Math.max(
     Array.from((line.fullText || '').replace(/\s+/g, '')).length,
     displayWords.length, 1
   );
-  const targetRows = Math.max(1, Math.floor(containerH * 0.65 / 100));
-  const rowCount = Math.min(displayWords.length, targetRows);
+  const rowCount = rowsForLine(totalGraphemes, displayWords.length, containerH, containerW);
   const chunks = chunkLine(displayWords, rowCount, seed);
   const calm = intensity === 'calm', chaotic = intensity === 'chaotic';
   const baseSpread = chaotic ? 15 : calm ? 0 : 6;
@@ -374,11 +385,11 @@ function buildLayout(line, displayWords, intensity, staggerMin, staggerMax, cont
 }
 function isCalmZero(calm, v) { return calm ? 0 : v; }
 
-function layoutCacheKey(line, intensity, staggerMin, staggerMax, H) {
+function layoutCacheKey(line, intensity, staggerMin, staggerMax, H, W) {
   const seg = (line.wordSegments || []).join('\u0001');
   return [
     line.startTime, line.endTime, line.fullText, seg,
-    intensity, Math.round(H / 24), staggerMin, staggerMax,
+    intensity, Math.round(H / 24), Math.round(W / 32), staggerMin, staggerMax,
   ].join('|');
 }
 
@@ -609,10 +620,10 @@ function mountForge(folium, container, ctx) {
   function getLayout(line, idx) {
     if (!line) return null;
     const theme = ctx.getTheme ? ctx.getTheme() : { animationIntensity: 'normal' };
-    const key = layoutCacheKey(line, theme.animationIntensity, 20, 100, H);
+    const key = layoutCacheKey(line, theme.animationIntensity, 20, 100, H, W);
     if (layoutCache.has(key)) return layoutCache.get(key);
     const dw = buildDisplayWords(line, folium.lyrics && folium.lyrics.segmentWords, folium);
-    const layout = buildLayout(line, dw, theme.animationIntensity, 20, 100, H, hashSeed(ctx.seed || String(line.startTime)));
+    const layout = buildLayout(line, dw, theme.animationIntensity, 20, 100, H, hashSeed(ctx.seed || String(line.startTime)), W);
     layout._energy = lineEnergy(line, idx > 0 ? ctx.lines[idx - 1] : null);
     if (layoutCache.size >= LAYOUT_CACHE_MAX) layoutCache.delete(layoutCache.keys().next().value);
     layoutCache.set(key, layout);
@@ -646,6 +657,17 @@ function mountForge(folium, container, ctx) {
   // 本行 DOM 建好的时刻（秒）：字的「从下方升起」窗口以它为最早起点。
   // 换行门控让新行往往只比开唱早 0.1s 才建出来，用理论起点会切掉大半个窗口。
   let lineBuiltSec = 0;
+  // 上一次真正重建文字层时的「排版签名」，onChange 里用来判断要不要推倒重来
+  let paintSig = '';
+  function paintSigOf(stack, weight) {
+    const disp = ctx.getDisplay ? ctx.getDisplay() : {};
+    const li = renderedLineIndex >= 0 && ctx.lines ? ctx.lines[renderedLineIndex] : null;
+    return [
+      renderedLineIndex, li ? li.fullText : '', li ? li.startTime : '',
+      disp.lyricsFontScale, disp.showText, themeForFont.animationIntensity,
+      S.glow, S.vig, S.palette, weight, stack, W, H, ctx.seed,
+    ].join('|');
+  }
 
   let staticPainted = -999;
   const wordNodes = [];
@@ -751,6 +773,8 @@ function mountForge(folium, container, ctx) {
     if (cell.glowShadow !== glowShadow) { cell.glowShadow = glowShadow; cell.glow.style.textShadow = glowShadow; }
     // 上一行的落尽/碎裂状态必须清干净，否则新行会带着残影出现
     holder.style.opacity = '1';
+    // 新词槽默认不出手前不可见，等抛掷窗口到了由 paintLyric 打开
+    holder.style.visibility = 'hidden';
     cell.ghost.style.transform = GHOST1_AT;
     cell.ghost2.style.transform = GHOST2_AT;
     if (cell.fallCrack) cell.fallCrack.style.opacity = '0';
@@ -800,11 +824,20 @@ function mountForge(folium, container, ctx) {
         if (cell.holder.parentNode !== rowEl) rowEl.appendChild(cell.holder);
         bindCell(cell, w, fontSize, fontWeight, (sp.wordMargins && sp.wordMargins[wi]) || WORD_GAP, glowShadow);
 
+        const ws = w.start * 1000;
         nodes.push({
           w, cell,
           holder: cell.holder, face: cell.face, rust: cell.rust, edge: cell.edge,
           ghost: cell.ghost, ghost2: cell.ghost2, heat: cell.heat, glow: cell.glow,
           scale: w.scale != null ? w.scale : 1,
+          fontPx: fontSize,
+          // 抛掷的个体差异：出手深度、越顶高度、横向漂移方向与自旋量
+          tv: {
+            d: 0.82 + fracRand(ws, 21) * 0.36,
+            a: 0.85 + fracRand(ws, 22) * 0.4,
+            x: (fracRand(ws, 23) > 0.5 ? 1 : -1) * (0.45 + fracRand(ws, 24) * 0.75),
+            rot: (fracRand(ws, 25) > 0.5 ? 1 : -1) * (4 + fracRand(ws, 26) * 9),
+          },
           strain: makeSpring(200, 20),
           lift: makeSpring(200, 20),
           struck: false, strikeAt: 0, level: 1,
@@ -831,7 +864,26 @@ function mountForge(folium, container, ctx) {
     }
   }
 
-  const LEAD_MS = 280;
+  // ---- 上抛：一次成形的抛物线（切水果式抛掷）----
+  // 旧写法是「开唱前缓动升起 + 开唱瞬间给一个上初速」两段拼接：缓动到位的速度是 0，
+  // 紧接着第二段又从 -v0 起步，中间必然顿一下，看起来就是「原地蹦一下」。
+  // 现在用一条抛物线同时穿过三个点：出手点（本位下方 D）、顶点（本位上方 A）、
+  // 落点（本位，正好是开唱时刻），位置和速度全程连续。
+  // 顶点在飞行进度 uA 处，由 A、D 决定：uA = r/(1+r)，r = sqrt(1+D/A)，
+  // 于是升段占约 65%、落段 35%，和切水果里「慢慢升、快落下」的节奏同构。
+  const TOSS_FLIGHT = 0.62;
+  const TOSS_DEPTH = 2.0;   // 出手点在字下方多深（× 字号）
+  const TOSS_APEX = 0.75;   // 越顶多高（× 字号）
+
+  // 换行提前量：新行的 DOM 要在首字开唱前 TOSS_FLIGHT 秒建好，首字才有完整的抛掷弧线。
+  // 触发换行到新行真正建好还有约 90ms 的收尾延迟，一并算进去。
+  // 两句挨得紧（快歌）时提前量就取整个空隙，弧线自动变矮；空隙为 0 时首字直接落位。
+  const SWITCH_LAT = 0.1;
+  function switchLead(prevEnd, nextStart) {
+    if (!isFinite(nextStart) || !(prevEnd > 0)) return 0.06;
+    const gap = Math.max(0, nextStart - prevEnd);
+    return Math.min(TOSS_FLIGHT + SWITCH_LAT, gap);
+  }
   function lastSungEnd(line) {
     if (!line) return -1;
 
@@ -858,7 +910,10 @@ function mountForge(folium, container, ctx) {
       if (!nx || typeof nx.startTime !== 'number') break;
       if (t < nx.startTime) {
         const pe = lastSungEnd(ctx.lines[i - 1]);
-        if (pe > 0 && t >= pe && t + LEAD_MS / 1000 >= nx.startTime) pick = i;
+        if (pe > 0) {
+          const lead = switchLead(pe, nx.startTime);
+          if (t >= Math.max(pe, nx.startTime - lead)) pick = i;
+        }
         break;
       }
       pick = i;
@@ -886,15 +941,17 @@ function mountForge(folium, container, ctx) {
       if (e > s) dur = e - s;
     }
     currentLineDur = dur;
-    // 消逝窗口：本行最后一个词结束 → 下一行切换（提前 LEAD_MS 预热）还剩多久。
-    // 快歌衔接紧，窗口变小，锈烂/碎裂按比例压缩，不会碎到一半被下一行顶掉。
+    // 消逝窗口：本行最后一个词结束 → 下一行真正接管 DOM 还剩多久。
+    // 接管时刻 = max(本行最后一个词唱完, 下一行开唱前 switchLead)，快歌衔接紧时窗口变小，
+    // 锈烂/碎裂按比例压缩，不会碎到一半被下一行顶掉。
     if (idx >= 0 && ctx.lines && ctx.lines[idx]) {
       const ln = ctx.lines[idx];
       const nx = ctx.lines[idx + 1];
       const lastEnd = lastSungEnd(ln);
       const nxStart = nx && typeof nx.startTime === 'number' ? nx.startTime : Infinity;
-      const remain = (isFinite(nxStart) && lastEnd > 0)
-        ? (nxStart * 1000 - LEAD_MS) - lastEnd * 1000
+      const switchAt = isFinite(nxStart) ? Math.max(lastEnd, nxStart - switchLead(lastEnd, nxStart)) : Infinity;
+      const remain = (isFinite(switchAt) && lastEnd > 0)
+        ? (switchAt - lastEnd) * 1000
         : Infinity;
       curDecay = decaySpan(remain);
     } else {
@@ -929,6 +986,7 @@ function mountForge(folium, container, ctx) {
       }
     }
     wordNodes.push(...(preNodes || renderLayout(currentLayout, currentBox, withEntry)));
+    paintSig = paintSigOf(fontStack, fontWeight);
   }
 
   const RUST_HOLD = 0.28;
@@ -937,10 +995,6 @@ function mountForge(folium, container, ctx) {
   const RUST_FACE_DARKEN = 0.6;
 
   const DECAY_MS = 1300;
-  const TOSS_DOWN = 200;
-  const T_RISE = 0.4;
-  const TOSS_G = 1400;
-  const TOSS_V0 = 300;
   const SHARD_AT = 0.00, SHARD_SPAN = 0.36;
   const FALL_AT = 0.22, FALL_SPAN = 0.50;
   const DUST_AT = 0.60, DUST_SPAN = 0.40;
@@ -1819,45 +1873,60 @@ function mountForge(folium, container, ctx) {
       const sinceStart = timeSec - w.start;
 
       const noToss = w.isFirst && !S.firstToss;
-      const tossWeight = w.isFirst || w.strong ? 1.2 : w.isLast ? 1.05 : 1.0;
-      let tossY = 0;
-      if (!noToss) {
-        if (sinceStart >= 0) {
-          const v0 = TOSS_V0 * tossWeight;
-          const tEnd = 2 * v0 / TOSS_G;
-          if (sinceStart <= tEnd) {
-            const y = -v0 * sinceStart + 0.5 * TOSS_G * sinceStart * sinceStart;
-            if (y < 0) tossY = y;
-          }
-        } else {
-          // 开唱前从下方 TOSS_DOWN 处升起。窗口起点取「建行时刻」与「理论起点」中较晚的：
-          // 没建出来的时间段无从动画，硬用理论起点会让字先在原位出现、到 -T_RISE 那一帧
-          // 再向下瞬移一整段——看起来就是原地蹦了一下。压缩到可用时长就从下方连贯升起。
-          const riseStart = Math.max(lineBuiltSec, w.start - T_RISE);
-          const riseSpan = Math.max(0.12, w.start - riseStart);
-          const u = clamp((timeSec - riseStart) / riseSpan, 0, 1);
-          const ease = 1 - Math.pow(1 - u, 3);
-          tossY = TOSS_DOWN * tossWeight * (1 - ease);
-        }
+      const f0 = Math.max(w.start - TOSS_FLIGHT, lineBuiltSec + 0.01);
+      const flySpan = w.start - f0;
+      const flying = !noToss && !ctx.staticMode && !reduceMotion() && flySpan > 0.06;
+      let tossY = 0, tossX = 0, tossRot = 0, born = true;
+      if (flying) {
+        // 建行太晚时窗口被压缩：出手深度与越顶高度同时按比例缩短，
+        // 否则 0.1s 内要走完两百多像素，就成了一道残影。
+        const k = clamp(flySpan / TOSS_FLIGHT, 0.42, 1);
+        const fs = n.fontPx || 60;
+        const tv = n.tv || { d: 1, a: 1, x: 0, rot: 0 };
+        const D = fs * TOSS_DEPTH * k * tv.d;
+        const A = fs * TOSS_APEX * k * tv.a;
+        const r = Math.sqrt(1 + D / A);
+        const uA = r / (1 + r);
+        const u = clamp((timeSec - f0) / flySpan, 0, 1);
+        const q = (u - uA) / (1 - uA);
+        tossY = -A + A * q * q;
+        tossX = tv.x * fs * 0.42 * (1 - u);
+        tossRot = tv.rot * (1 - u) * (1 - u);
+        born = timeSec >= f0;
       }
       n.tossY = tossY;
 
+      // 出手之前这个字不该被看见：换行时整行 DOM 是一次建出来的，后面的字常常要等
+      // 好几秒才轮到，旧版本就让它们先在终点位置上待着，等抛掷窗口一到再瞬移下去——
+      // 这也是「原地蹦一下」的来源之一。用 visibility 而非 display，行宽高保持稳定。
+      if (paint) {
+        const vis = born ? 'visible' : 'hidden';
+        if (cache.vis !== vis) { cache.vis = vis; n.holder.style.visibility = vis; }
+      }
+
       const baseScale = n.scale;
 
-      const inRise = sinceStart >= -T_RISE && sinceStart < 0;
-      const targetScale = (active || inRise) ? baseScale * ACTIVE_SCALE : passed ? baseScale : 0.5;
-      if (inRise && !n.riseSeeded) {
-        n.strain.x = baseScale * ACTIVE_SCALE;
+      const airborne = flying && sinceStart < 0;
+      const targetScale = (active || airborne) ? baseScale * ACTIVE_SCALE : passed ? baseScale : 0.5;
+      // 新建的节点（含换行后重建）弹簧从 0 起步，会在开唱那一帧先缩到 0.5 再涨回来。
+      // 首帧直接对齐到当前目标值，之后才交给弹簧。
+      if (!n.strainInit) {
+        n.strainInit = true;
+        n.strain.x = targetScale;
+        n.strain.v = 0;
+      }
+      if (airborne && !n.riseSeeded) {
+        n.strain.x = baseScale * ACTIVE_SCALE * 0.88;
         n.strain.v = 0;
         n.riseSeeded = true;
-      } else if (!inRise) {
+      } else if (!airborne) {
         n.riseSeeded = false;
       }
       stepSpring(n.strain, targetScale, dt);
       stepSpring(n.lift, active ? -2 : 0, dt);
       const liftScale = Math.max(0.5, n.strain.x);
       if (paint) {
-        n.holder.style.transform = `translate3d(${w.x}px,${(w.y + n.lift.x + (n.tossY || 0)).toFixed(2)}px,0) scale(${liftScale.toFixed(4)}) rotate(${w.rotate}deg)`;
+        n.holder.style.transform = `translate3d(${(w.x + tossX).toFixed(2)}px,${(w.y + n.lift.x + (n.tossY || 0)).toFixed(2)}px,0) scale(${liftScale.toFixed(4)}) rotate(${(w.rotate + tossRot).toFixed(2)}deg)`;
       }
 
       const since = n.strikeAt ? now - n.strikeAt : -1e9;
@@ -2009,12 +2078,21 @@ function mountForge(folium, container, ctx) {
   };
   const offTime = subscribeTime();
 
+  // 宿主换行时也会回调 onChange，而此时这一行往往已经渲染好了（我们提前 switchLead 抢跑）。
+  // 无脑重建会让整行 DOM 在建好的那一刻被推倒重来：多一次全量重排，还会把抛掷弹簧、
+  // 击打状态、碎裂层全部重置——正是「每句开头顿一下」的来源之一。只在真正影响排版/配色的
+  // 输入变化时才重建。
   const repaintStatic = () => {
-    clearDecay();
     readSettings();
     themeForFont = ctx.getTheme ? ctx.getTheme() : {};
-    fontStack = hostFontStack(themeForFont);
-    fontWeight = hostFontWeight(themeForFont, 700);
+    const nextStack = hostFontStack(themeForFont);
+    const nextWeight = hostFontWeight(themeForFont, 700);
+    const sig = paintSigOf(nextStack, nextWeight);
+    if (sig === paintSig) return;
+    paintSig = sig;
+    clearDecay();
+    fontStack = nextStack;
+    fontWeight = nextWeight;
     stage.style.fontFamily = fontStack;
     _lastStageFilter = ''; stage.style.filter = '';
     updateVignette();
