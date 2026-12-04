@@ -10,6 +10,8 @@ const DUST_GAIN = 1.8;
 const BLOOM_SCALE = 0.25;
 const BLOOM_EVERY = 3;
 const MAX_PARTICLES = 3200;
+// 片头信息行等短行（< 2s）单独设峰，避免 8 个词同帧齐发在 1.5 秒内堆到全局上限
+const SHORT_LINE_PARTICLE_CAP = 1800;
 const FRAME_SPARK_BUDGET = 1200;
 const STRIKE_PER_FRAME = 3;
 const SHAKE_VMAX = 2000;
@@ -838,6 +840,7 @@ function mountForge(folium, container, ctx) {
 
   function buildCurrent(withEntry = true) {
     const idx = ctx.staticMode && ctx.staticLineIndex != null ? ctx.staticLineIndex : resolveLineIndex();
+    if (idx >= 0 && currentBox.style.visibility) currentBox.style.visibility = '';
     if (idx === renderedLineIndex) return;
     renderedLineIndex = idx;
     let dur = Infinity;
@@ -854,6 +857,20 @@ function mountForge(folium, container, ctx) {
       if (e > s) dur = e - s;
     }
     currentLineDur = dur;
+    // 消逝窗口：本行最后一个词结束 → 下一行切换（提前 LEAD_MS 预热）还剩多久。
+    // 快歌衔接紧，窗口变小，锈烂/碎裂按比例压缩，不会碎到一半被下一行顶掉。
+    if (idx >= 0 && ctx.lines && ctx.lines[idx]) {
+      const ln = ctx.lines[idx];
+      const nx = ctx.lines[idx + 1];
+      const lastEnd = lastSungEnd(ln);
+      const nxStart = nx && typeof nx.startTime === 'number' ? nx.startTime : Infinity;
+      const remain = (isFinite(nxStart) && lastEnd > 0)
+        ? (nxStart * 1000 - LEAD_MS) - lastEnd * 1000
+        : Infinity;
+      curDecay = decaySpan(remain);
+    } else {
+      curDecay = decaySpan(Infinity);
+    }
     currentLayout = idx >= 0 ? getLayout(ctx.lines[idx], idx) : null;
     wordNodes.length = 0;
     if (!currentLayout) return;
@@ -898,11 +915,30 @@ function mountForge(folium, container, ctx) {
   const SHARD_AT = 0.00, SHARD_SPAN = 0.36;
   const FALL_AT = 0.22, FALL_SPAN = 0.50;
   const DUST_AT = 0.60, DUST_SPAN = 0.40;
+
+  // 消逝节奏：慢歌保留 2.13s 的厚重感；快歌按「本行最后一个词结束 → 下一行切换」的
+  // 剩余时间等比压缩，避免碎裂动画跑到一半就被下一句顶掉。下限 350ms，保证碎裂仍成立。
   const FALL_START_MS = (RUST_HOLD + RUST_FALL) * 1000;
+  const DECAY_TOTAL_MS = FALL_START_MS + DECAY_MS;
+  const DECAY_MIN_MS = 350;
+  const decaySpan = remainMs => {
+    const total = isFinite(remainMs)
+      ? clamp(remainMs * 0.9, DECAY_MIN_MS, DECAY_TOTAL_MS)
+      : DECAY_TOTAL_MS;
+    const k = total / DECAY_TOTAL_MS;
+    return {
+      total,
+      hold: RUST_HOLD * 1000 * k,
+      fall: RUST_FALL * 1000 * k,
+      head: FALL_START_MS * k,
+      tail: DECAY_MS * k,
+    };
+  };
+  let curDecay = decaySpan(Infinity);
 
   const seg = (u, at, span) => clamp((u - at) / span, 0, 1);
   function fallPhases(sinceEndMs) {
-    const u = clamp((sinceEndMs - FALL_START_MS) / DECAY_MS, 0, 1);
+    const u = clamp((sinceEndMs - curDecay.head) / curDecay.tail, 0, 1);
     return {
       u,
       shard: seg(u, SHARD_AT, SHARD_SPAN),
@@ -1259,13 +1295,15 @@ function mountForge(folium, container, ctx) {
       x: r.left - cr.left + r.width * 0.56 + (rand() * 2 - 1) * 0.12 * r.width * (0.35 + S.asym * 0.65) + S.asym * 0.05 * r.width,
       y: r.top - cr.top + r.height * 0.82 + (rand() * 2 - 1) * 0.08 * r.height * (0.35 + S.asym * 0.65),
     };
-    const mult = S.density * (0.75 + dg * 0.25) * FX_GAIN;
+    // 片头信息行这类短行一闪而过，粒子量打六折，避免 1.5 秒内堆到上限把首帧拖长
+    const shortLine = isFinite(currentLineDur) && currentLineDur < 2;
+    const mult = S.density * (0.75 + dg * 0.25) * FX_GAIN * (shortLine ? 0.6 : 1);
     const baseCount = node.level === 1 ? (8 + rand() * 6)
                     : node.level === 2 ? (28 + rand() * 20)
                     : (56 + rand() * 28);
     const count = Math.min(
       Math.max(0, Math.round(baseCount * mult * SPARK_GAIN * 0.81)),
-      Math.max(0, MAX_PARTICLES - particles.length),
+      Math.max(0, (shortLine ? SHORT_LINE_PARTICLE_CAP : MAX_PARTICLES) - particles.length),
       budget === undefined ? Infinity : Math.max(0, Math.round(budget))
     );
     const lifeCap = isFinite(currentLineDur) ? Math.max(0.25, currentLineDur * 0.9) : Infinity;
@@ -1641,7 +1679,8 @@ function mountForge(folium, container, ctx) {
         if (st > 0 && (st < 1 || timeSec - n.w.start < LATE_STRIKE)) strikeN++;
       }
     }
-    const sparkBudget = strikeN > 1 ? FRAME_SPARK_BUDGET / Math.min(strikeN, STRIKE_PER_FRAME) : Infinity;
+    const frameBudget = (isFinite(currentLineDur) && currentLineDur < 2) ? 700 : FRAME_SPARK_BUDGET;
+    const sparkBudget = strikeN > 1 ? frameBudget / Math.min(strikeN, STRIKE_PER_FRAME) : Infinity;
     let strikeLeft = STRIKE_PER_FRAME;
 
     wordNodes.forEach(n => {
@@ -1738,7 +1777,7 @@ function mountForge(folium, container, ctx) {
         specContrast = 1 + pulse * 0.35;
       }
       const sinceEnd = timeSec * 1000 - w.end * 1000;
-      const rustU = passed && n.strikeAt ? clamp((sinceEnd - RUST_HOLD * 1000) / (RUST_FALL * 1000), 0, 1) : 0;
+      const rustU = passed && n.strikeAt ? clamp((sinceEnd - curDecay.hold) / Math.max(1, curDecay.fall), 0, 1) : 0;
 
       const faceForged = faceAge < 0 ? 0.55 : 0.55 + clamp(faceAge / faceRise, 0, 1) * 0.45;
       const face = faceForged - rustU * RUST_FACE_DARKEN;
@@ -1972,6 +2011,16 @@ function mountForge(folium, container, ctx) {
   pendingLineIndex = lastIndexSeen;
   finishing = false;
   buildCurrent();
+  // 第一句尚未来到时先把槽位建好：把 100ms 级的构建与首次布局留在挂载，
+  // 而不是压在第一句出现的那一帧（片头「卡一下」的主要来源）。
+  if (!ctx.staticMode && renderedLineIndex < 0 && ctx.lines && ctx.lines.length) {
+    const firstLayout = getLayout(ctx.lines[0], 0);
+    if (firstLayout) {
+      renderLayout(firstLayout, currentBox, false);
+      renderedLineIndex = -2;
+      currentBox.style.visibility = 'hidden';
+    }
+  }
   paintLyric(lyricTime, performance.now(), 0.016);
 
   if (ctx.staticMode) paintStaticFrame(performance.now());
