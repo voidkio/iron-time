@@ -10,7 +10,9 @@ Folium 逐字歌词视觉：铁水浇筑、锤击迸火。
 
 
 
-https://github.com/user-attachments/assets/591874f4-9072-4b96-ad9b-4797b3014e1b
+https://github.com/user-attachments/assets/6fd189c7-0b78-4b71-a9ff-3d47a89793b9
+
+
 
 
 ## 效果
