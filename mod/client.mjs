@@ -39,6 +39,7 @@ const SETTINGS = [
   { key: 'firstToss', type: 'boolean', label: G('句首上抛动画', 'Lead word toss'), group: G('真实度 / REALISM', 'REALISM'), defaultValue: true },
   { key: 'vlift', type: 'number', label: G('整体上移（%屏高）', 'Vertical lift (% height)'), group: G('排版 / LAYOUT', 'LAYOUT'), min: -10, max: 20, step: 1, defaultValue: 8 },
   { key: 'fscale', type: 'number', label: G('字号倍率', 'Font scale'), group: G('排版 / LAYOUT', 'LAYOUT'), min: 0.6, max: 1.6, step: 0.05, defaultValue: 1 },
+  { key: 'fjitter', type: 'number', label: G('字号随机幅度', 'Font size jitter'), group: G('排版 / LAYOUT', 'LAYOUT'), min: 0, max: 0.5, step: 0.01, defaultValue: 0.22 },
   { key: 'palette', type: 'select', label: G('配色', 'Thermal profile'),    group: G('配色 / THERMAL PROFILE', 'THERMAL PROFILE'),
     options: [
       { value: 'standard', label: G('标准锻热', 'Standard forge') },
@@ -489,42 +490,70 @@ function measureOverlapFit(area, line) {
   return Math.max(MIN_FIT, ratio * FIT_SLACK);
 }
 
-// ---- 字号自适应 ----
-// 设计字号仍按「容器宽 × 5.5%」给（40~72px 的绝对区间保住观感），再按本行真正要占的
-// 宽高做等比收缩：行数由字数决定之后，16 个字会拆成 8 行、2 个字只有 1 行，若一律用设计
-// 字号，长句必然顶出画面。这里先解析式算一遍（不用量 DOM、不用渲染第二遍），渲染完再按
-// 真实几何复核一次兜底。只缩不涨，所以短句不会被撑大，句子之间也不会忽大忽小。
+// ---- 字号自适应（全曲统一）----
+// 以前是逐行算：设计号按「容器宽 × 5.5%」，再拿本行的行数/最长行去压。但行数上限
+// （rowsForLine 用 0.66H 反推）和字号预算（这里用 0.70H）共用同一套高度公式，代数上
+// fitH ≈ 0.92×设计号 + 6.6，只要设计号 < 80px 就恒大于设计号——那段「只缩不涨」从
+// 来没触发过，实测各种分辨率下字号恒为 70~72px。
+// 现在改成先扫一遍全曲，取「最挤的那一句」（行数最多、最长行最宽）来定一个全局倍率，
+// 整首歌共用一个字号：短句不会被单独放大，长句也不会显得小，句与句之间不忽大忽小。
+// 只缩不涨，下限 42% 设计号；渲染完仍按真实几何复核一次兜底。
 const FS_DESIGN_W = 0.055;
 const FS_DESIGN_MIN = 40;
 const FS_DESIGN_MAX = 72;
 const ROW_EXTRA = 18;      // 每行除字高外的固定开销：padding .2rem×2 + marginBottom .6rem
 const FS_FLOOR_K = 0.42;   // 最多缩到设计字号的 42%
 const FS_FIT_SLACK = 0.94; // 留 6% 给行旋转、上抛越顶与字体重心偏移
+// 整块文字的目标高度（× 容器高）。全曲最挤的那句按这个预算定字号，其余句子共用。
+const FS_BLOCK_TARGET = 0.55;
+
+let _songKey = '', _songRatio = 1;
+function songFontRatio(W, H, fs0) {
+  const lines = ctx.lines || [];
+  if (!lines.length) return 1;
+  // 缓存键：尺寸、倍率、句数、总字数。全曲扫一遍是 O(句数)，但只在换尺寸/换设置时算。
+  let sum = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    if (!ln) continue;
+    const t = ln.fullText || (Array.isArray(ln.words) ? ln.words.map(w => w.text).join('') : '');
+    sum += t.length + (Array.isArray(ln.words) ? ln.words.length : 0) * 7;
+  }
+  const key = W + '|' + H + '|' + fs0 + '|' + lines.length + '|' + sum;
+  if (key === _songKey) return _songRatio;
+
+  const design = clamp(W * FS_DESIGN_W, FS_DESIGN_MIN, FS_DESIGN_MAX) * fs0;
+  const availH = Math.max(60, H * FS_BLOCK_TARGET - 32) * FS_FIT_SLACK;
+  const availW = Math.max(60, Math.min(W - 32, 1024)) * FS_FIT_SLACK;
+  let ratio = 1;
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    if (!ln) continue;
+    const words = Array.isArray(ln.words) ? ln.words : null;
+    const graphemes = Math.max(
+      Array.from(String(ln.fullText || '').replace(/\s+/g, '')).length,
+      words ? words.length : 1, 1
+    );
+    const rows = rowsForLine(graphemes, words ? words.length : graphemes, H, W);
+    // chunkLine 把余量随机摊给各行，单行最多约 avg×1.5；按最挤的那行算宽度预算
+    const widest = Math.min(graphemes, Math.max(1, Math.ceil(graphemes / rows * 1.5)));
+    const fitH = (availH / rows - ROW_EXTRA) / GLOW_LINE_HEIGHT;
+    const gaps = Math.max(0, widest - 1) * 12.8;   // WORD_GAP = 0.8rem
+    const fitW = Math.max(12, availW - gaps - 16) / (widest * 1.06);
+    const r = Math.min(1, fitH / design, fitW / design);
+    if (r < ratio) ratio = r;
+  }
+  _songKey = key;
+  _songRatio = Math.max(FS_FLOOR_K, ratio);
+  return _songRatio;
+}
 
 function fontPlan(layout, W, H, fontScale) {
-  const d = layout.densityScale || 1;
   // 宿主没给 lyricsFontScale 时按 1 处理：以前直接乘 undefined 会得到 NaN，
   // font-size 写进去是非法值被忽略，字号就退化成继承值了。
   const fs0 = (Number.isFinite(fontScale) && fontScale > 0) ? fontScale : 1;
-  const design = clamp(W * FS_DESIGN_W * d, FS_DESIGN_MIN * d, FS_DESIGN_MAX * d) * fs0;
-  const rows = Math.max(1, layout.rows ? layout.rows.length : 1);
-  // 可用区域 = 文字舞台（min(70vh,容器高)）减 area 上下 2rem padding
-  const availH = Math.max(60, Math.min(H * 0.70, H) - 32) * FS_FIT_SLACK;
-  const availW = Math.max(60, Math.min(W - 32, 1024)) * FS_FIT_SLACK;
-  const fitH = (availH / rows - ROW_EXTRA) / GLOW_LINE_HEIGHT;
-
-  let widest = 0, gapSum = 0;
-  const rowList = layout.rows || [];
-  for (let i = 0; i < rowList.length; i++) {
-    const row = rowList[i];
-    if (row._chars == null) {
-      row._chars = Array.from(row.words.map(w => w.text).join('').replace(/\s+/g, '')).length;
-      row._gaps = Math.max(0, row.words.length - 1) * 12.8; // WORD_GAP = 0.8rem
-    }
-    if (row._chars > widest) { widest = row._chars; gapSum = row._gaps; }
-  }
-  const fitW = widest > 0 ? Math.max(12, availW - gapSum - 16) / (widest * 1.06) : Infinity;
-  return Math.max(design * FS_FLOOR_K, Math.min(design, fitH, fitW));
+  const design = clamp(W * FS_DESIGN_W, FS_DESIGN_MIN, FS_DESIGN_MAX) * fs0;
+  return Math.max(design * FS_FLOOR_K, design * songFontRatio(W, H, fs0));
 }
 
 function computePartitaSpacing(layout) {
@@ -847,6 +876,7 @@ function mountForge(folium, container, ctx) {
     const fontScale = ctx.getDisplay ? ctx.getDisplay().lyricsFontScale : 1;
     const userScale = Number.isFinite(S.fscale) && S.fscale > 0 ? S.fscale : 1;
     const fontSize = fontPlan(layout, W, H, (Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1) * userScale);
+    const fontJitter = clamp(Number.isFinite(S.fjitter) ? S.fjitter : 0, 0, 0.5);
     const spacing = computePartitaSpacing(layout);
     const faceBg = FACE_BG.replace('__RUST__', rustTexUrl());
     const rustBg = RUST_BG.replace('__RUST__', rustTexUrl());
@@ -875,7 +905,13 @@ function mountForge(folium, container, ctx) {
         let cell = r.cells[wi];
         if (!cell) { cell = r.cells[wi] = makeCell(faceBg, rustBg); }
         if (cell.holder.parentNode !== rowEl) rowEl.appendChild(cell.holder);
-        bindCell(cell, w, fontSize, fontWeight, (sp.wordMargins && sp.wordMargins[wi]) || WORD_GAP, glowShadow);
+        // 每个字的字号在「全曲统一基准」上再随机收一点：只往下抖（1-jitter ~ 1），
+        // 所以整首歌不会因为随机而超出尺寸预算，看起来是手写错落而不是被放大。
+        // 种子用开唱时刻，同一句重播、跳转回来都是同一个字号；乘 7919 是为了让相邻两字
+        // 也差得开（直接乘 1000 时 sin 哈希在相邻值上会撞出几乎相同的数）。
+        const jf = fontJitter > 0 ? 1 - fontJitter * fracRand(w.start * 7919 + 3.7, 17) : 1;
+        const fsW = fontSize * jf;
+        bindCell(cell, w, fsW, fontWeight, (sp.wordMargins && sp.wordMargins[wi]) || WORD_GAP, glowShadow);
 
         const ws = w.start * 1000;
         nodes.push({
@@ -883,7 +919,8 @@ function mountForge(folium, container, ctx) {
           holder: cell.holder, face: cell.face, rust: cell.rust, edge: cell.edge,
           ghost: cell.ghost, ghost2: cell.ghost2, heat: cell.heat, glow: cell.glow,
           scale: w.scale != null ? w.scale : 1,
-          fontPx: fontSize,
+          fontPx: fsW,
+          fontJit: jf,
           // 抛掷的个体差异：出手深度、越顶高度、横向漂移方向与自旋量
           tv: {
             d: 0.82 + fracRand(ws, 21) * 0.36,
@@ -1021,11 +1058,12 @@ function mountForge(folium, container, ctx) {
       const lineEl = area && area.querySelector ? area.querySelector('[data-overlap-fit-line]') : null;
       const need = (area && lineEl) ? measureOverlapFit(area, lineEl) : 1;
       if (need < 0.995) {
-        const fs1 = Math.max(10, (wordNodes[0].fontPx || 60) * need);
-        const px = `${fs1.toFixed(2)}px`;
+        // 兜底缩放要逐字各缩各的：每个字本来就带随机倍率，统一写一个值会把随机抹掉。
         for (let i = 0; i < wordNodes.length; i++) {
-          wordNodes[i].holder.style.fontSize = px;
-          wordNodes[i].fontPx = fs1;
+          const n = wordNodes[i];
+          const fs1 = Math.max(10, (n.fontPx || 60) * need);
+          n.holder.style.fontSize = `${fs1.toFixed(2)}px`;
+          n.fontPx = fs1;
         }
       }
     }
