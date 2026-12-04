@@ -1,6 +1,9 @@
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const lerp = (a, b, t) => a + (b - a) * t;
 const RAD = Math.PI / 180;
+// DOM 写入的精度没必要比屏幕高：透明度量化到 0.01、位移量化到整数像素，
+// 值在阈值内微动就不会触发重绘（冷却尾段大量这种「几乎不变」的帧）。
+const q2 = v => (Math.round(v * 100) / 100).toFixed(2);
 
 const FX_GAIN = 5;
 const SHOCK_GAIN = 1.8;
@@ -33,7 +36,7 @@ const SETTINGS = [
   { key: 'bloom',  type: 'boolean', label: G('Bloom 后处理', 'Bloom post'),  group: G('真实度 / REALISM', 'REALISM'), defaultValue: true },
   { key: 'bloomStrength', type: 'number', label: G('Bloom 强度', 'Bloom strength'), group: G('真实度 / REALISM', 'REALISM'), min: 0, max: 1.5, step: 0.01, defaultValue: 0.75 },
   { key: 'ambient', type: 'boolean', label: G('环境余烬', 'Ambient embers'), group: G('真实度 / REALISM', 'REALISM'), defaultValue: true },
-  { key: 'firstToss', type: 'boolean', label: G('句首上抛动画', 'Lead word toss'), group: G('真实度 / REALISM', 'REALISM'), defaultValue: false },
+  { key: 'firstToss', type: 'boolean', label: G('句首上抛动画', 'Lead word toss'), group: G('真实度 / REALISM', 'REALISM'), defaultValue: true },
   { key: 'palette', type: 'select', label: G('配色', 'Thermal profile'),    group: G('配色 / THERMAL PROFILE', 'THERMAL PROFILE'),
     options: [
       { value: 'standard', label: G('标准锻热', 'Standard forge') },
@@ -76,6 +79,20 @@ const LUTS_RGB = Object.fromEntries(
   })])
 );
 
+// rgba() 字符串缓存：宽高比固定的调色板只有 256 个颜色，alpha 量化到 1/32。
+// 火花每帧要写 2~3 次颜色，3200 颗就是近万次模板拼接 + toFixed → 每帧上万个临时
+// 字符串，GC 一抖就掉帧。这里改成查表，稳态下不再产生新字符串。
+const RGBA_CACHE = new Map();
+function rgbaOf(rgb, a) {
+  const q = a <= 0 ? 0 : a >= 1 ? 32 : (a * 32) | 0;
+  const k = (rgb[0] << 16) | (rgb[1] << 8) | rgb[2];
+  let slot = RGBA_CACHE.get(k);
+  if (!slot) { slot = new Array(33); RGBA_CACHE.set(k, slot); }
+  let s = slot[q];
+  if (!s) { s = `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${(q / 32).toFixed(3)})`; slot[q] = s; }
+  return s;
+}
+
 function chooseShape(r) {
   if (r < 0.58) return 'trail';
   if (r < 0.76) return 'cross';
@@ -88,7 +105,6 @@ const BRANCH_AT = 0.10;
 function forkAtOf(p) { return FORK_MIN + fracRand(p.seed || 0, 5.3) * (FORK_MAX - FORK_MIN); }
 function drawSparkShape(c, p, u, colRgb, alpha) {
   const sz = p.size * (1 - u * 0.35);
-  const rgb = `${colRgb[0]},${colRgb[1]},${colRgb[2]}`;
 
   const preFork = p.shape === 'cross' && u < (p.variant === 2 ? forkAtOf(p) : BRANCH_AT);
   if (p.shape === 'trail' || preFork || (p.shape !== 'scale' && p.layer === 2 && u < 0.5)) {
@@ -98,15 +114,15 @@ function drawSparkShape(c, p, u, colRgb, alpha) {
 
     c.lineCap = 'round';
     if (sz > 1.5) {
-      c.fillStyle = `rgba(${rgb},${(alpha * 0.20).toFixed(3)})`;
+      c.fillStyle = rgbaOf(colRgb, alpha * 0.20);
       c.beginPath(); c.arc(p.x, p.y, sz * 1.45 * shrink, 0, Math.PI * 2); c.fill();
     }
-    c.strokeStyle = `rgba(${rgb},${alpha.toFixed(3)})`;
+    c.strokeStyle = rgbaOf(colRgb, alpha);
     c.lineWidth = Math.max(0.5, sz * 0.82);
     c.beginPath(); c.moveTo(p.x, p.y); c.lineTo(tx, ty); c.stroke();
 
     if (sz > 0.9) {
-      c.fillStyle = `rgba(${rgb},${Math.min(1, alpha * 1.05).toFixed(3)})`;
+      c.fillStyle = rgbaOf(colRgb, alpha * 1.05);
       c.beginPath(); c.arc(p.x, p.y, Math.max(0.55, sz * 0.82 * shrink), 0, Math.PI * 2); c.fill();
     }
     return;
@@ -118,8 +134,7 @@ function drawSparkShape(c, p, u, colRgb, alpha) {
     if (u >= fa && u < FORK_END) {
       const lu = (u - fa) / (FORK_END - fa);
       const len = (9 + sz * 5.2) * (1 - lu * 0.55);
-      const fade = alpha * (1 - lu);
-      c.strokeStyle = `rgba(${rgb},${fade.toFixed(3)})`;
+      c.strokeStyle = rgbaOf(colRgb, alpha * (1 - lu));
       c.lineWidth = Math.max(0.7, sz * 0.62);
       c.save(); c.translate(p.x, p.y);
       c.lineCap = 'round';
@@ -150,7 +165,7 @@ function drawSparkShape(c, p, u, colRgb, alpha) {
   if (p.shape === 'scale') {
     const v = p.variant || 0;
     const sw = 3.4 + sz * 1.6, sh = 1.1 + sz * 0.38;
-    c.fillStyle = `rgba(${rgb},${(alpha * 0.56).toFixed(3)})`;
+    c.fillStyle = rgbaOf(colRgb, alpha * 0.56);
     c.scale(1, 1 - u * 0.6);
     if (v === 1) {
       c.beginPath(); c.moveTo(0, -sh * 1.4); c.lineTo(sw, 0);
@@ -163,7 +178,7 @@ function drawSparkShape(c, p, u, colRgb, alpha) {
       c.lineTo(sw, sh); c.lineTo(-sw * 0.55, sh * 0.6); c.closePath(); c.fill();
     }
   } else {
-    c.fillStyle = `rgba(${rgb},${(alpha * 0.82).toFixed(3)})`;
+    c.fillStyle = rgbaOf(colRgb, alpha * 0.82);
     c.beginPath();
     const vs = p.verts || [1, 1, 1];
     for (let k = 0; k < vs.length; k++) {
@@ -545,6 +560,15 @@ function mountForge(folium, container, ctx) {
   } catch (e) { bloomCanvas = null; bloomCtx = null; }
 
   let W = 0, H = 0, DPR = 1;
+  // 容器相对视口的位置只在 resize 变化，缓存下来，避免每次击打都强制一次布局
+  let containerRect = null;
+  const hostOrigin = () => {
+    if (!containerRect) {
+      const r = container.getBoundingClientRect();
+      containerRect = { left: r.left, top: r.top };
+    }
+    return containerRect;
+  };
 
   let PX = 1;
   function resizeBloom() {
@@ -561,6 +585,7 @@ function mountForge(folium, container, ctx) {
     updateVignette();
     W = Math.max(1, container.clientWidth || window.innerWidth);
     H = Math.max(1, container.clientHeight || window.innerHeight);
+    containerRect = null;
     DPR = Math.min(window.devicePixelRatio || 1, 2);
     PX = clamp(Math.min(W / 1920, H / 1080), 0.6, 2.5);
     fx.width = Math.round(W * DPR); fx.height = Math.round(H * DPR);
@@ -618,6 +643,9 @@ function mountForge(folium, container, ctx) {
 
   let currentLayout = null, renderedLineIndex = -2;
   let currentLineDur = Infinity;
+  // 本行 DOM 建好的时刻（秒）：字的「从下方升起」窗口以它为最早起点。
+  // 换行门控让新行往往只比开唱早 0.1s 才建出来，用理论起点会切掉大半个窗口。
+  let lineBuiltSec = 0;
 
   let staticPainted = -999;
   const wordNodes = [];
@@ -843,6 +871,7 @@ function mountForge(folium, container, ctx) {
     if (idx >= 0 && currentBox.style.visibility) currentBox.style.visibility = '';
     if (idx === renderedLineIndex) return;
     renderedLineIndex = idx;
+    lineBuiltSec = ctx.staticMode ? -1e9 : lyricTime;
     let dur = Infinity;
     if (idx >= 0 && ctx.lines[idx]) {
       const ln = ctx.lines[idx];
@@ -1067,8 +1096,8 @@ function mountForge(folium, container, ctx) {
     if (reduceMotion()) return;
     const rand = Math.random;
     const rustColors = [[150, 60, 26], [96, 34, 16], [58, 28, 20], [180, 74, 24]];
-    const rect = n.holder.getBoundingClientRect && n.holder.getBoundingClientRect();
-    const cr = container.getBoundingClientRect();
+    const rect = n._rect || (n.holder.getBoundingClientRect && n.holder.getBoundingClientRect());
+    const cr = hostOrigin();
     const cx = rect ? (rect.left - cr.left + rect.width / 2) : (W / 2 + (n.w.x || 0));
     const cy = rect ? (rect.top - cr.top + rect.height / 2) : (H / 2 + (n.w.y || 0));
     if (!tail && n.level >= 2 && S.shock > 0) {
@@ -1103,10 +1132,10 @@ function mountForge(folium, container, ctx) {
     if (reduceMotion()) return;
     const rand = Math.random;
     const rustColors = [[150, 60, 26], [96, 34, 16], [58, 28, 20], [180, 74, 24]];
-    const cr = container.getBoundingClientRect();
+    const cr = hostOrigin();
     nodeStates.forEach(st => {
       const n = st.n;
-      const rect = n.holder.getBoundingClientRect && n.holder.getBoundingClientRect();
+      const rect = n._rect || (n.holder.getBoundingClientRect && n.holder.getBoundingClientRect());
       const cx = rect ? (rect.left - cr.left + rect.width / 2) : (W / 2 + (n.w.x || 0));
       const cy = rect ? (rect.top - cr.top + rect.height / 2) : (H / 2 + (n.w.y || 0));
       const count = 9 + (rand() * 7 | 0);
@@ -1286,8 +1315,9 @@ function mountForge(folium, container, ctx) {
   }
   function emitSparks(node, now, budget) {
     if (reduceMotion()) return;
-    const r = node.holder.getBoundingClientRect();
-    const cr = container.getBoundingClientRect();
+    // r 由本帧开头的批量量测给出（见 paintLyric），没有才现场量
+    const r = node._rect || node.holder.getBoundingClientRect();
+    const cr = hostOrigin();
     const rand = mulberry32(hashSeed(String(node.w.start) + node.w.text));
     const dg = durGain(node.w.end - node.w.start);
     const groundY = groundFor();
@@ -1427,7 +1457,7 @@ function mountForge(folium, container, ctx) {
     fxctx.restore();
   }
 
-  function applyBloom() {
+  function applyBloom(bx) {
     if (!S.bloom || !bloomCtx || reduceMotion()) return;
     if (!bloomW || !bloomH) return;
     if (++bloomTick % BLOOM_EVERY === 1) {
@@ -1438,13 +1468,31 @@ function mountForge(folium, container, ctx) {
     }
     fxctx.globalCompositeOperation = 'lighter';
     fxctx.globalAlpha = S.bloomStrength;
-    fxctx.drawImage(bloomCanvas, 0, 0, bloomW, bloomH, 0, 0, W, H);
+    // 只把 bloom 合成到本帧真有粒子的那块：整屏加色合成本身就是一次全屏填充，
+    // 而粒子通常只占画面中间一小片。留 64px 余量吃掉 blur 的溢出。
+    if (bx && bx.area < W * H * 0.9) {
+      const m = 64;
+      const x0 = Math.max(0, bx.x0 - m), y0 = Math.max(0, bx.y0 - m);
+      const x1 = Math.min(W, bx.x1 + m), y1 = Math.min(H, bx.y1 + m);
+      if (x1 > x0 && y1 > y0) {
+        const kx = bloomW / W, ky = bloomH / H;
+        fxctx.drawImage(
+          bloomCanvas,
+          x0 * kx, y0 * ky, (x1 - x0) * kx, (y1 - y0) * ky,
+          x0, y0, x1 - x0, y1 - y0
+        );
+      }
+    } else {
+      fxctx.drawImage(bloomCanvas, 0, 0, bloomW, bloomH, 0, 0, W, H);
+    }
     fxctx.globalAlpha = 1;
     fxctx.globalCompositeOperation = 'source-over';
   }
 
   function drawFx(now, dt) {
     fxctx.clearRect(0, 0, W, H);
+    // 本帧有内容的包围盒（CSS px），用于把 bloom 合成限制在这一块
+    let bx0 = Infinity, by0 = Infinity, bx1 = -Infinity, by1 = -Infinity;
     drawAmbientSpawn();
     for (let i = particles.length - 1; i >= 0; i--) {
       const p = particles[i];
@@ -1467,6 +1515,11 @@ function mountForge(folium, container, ctx) {
         ? Math.pow(1 - u, 1.5) * 0.5
         : clamp(Math.pow(1 - u, 1.1) * (p.layer === 0 ? 0.78 : 1) * 1.20, 0, 1);
       if (alpha > 0.01) {
+        const m2 = p.size * 3 + 20 + Math.max(Math.abs(p.vx), Math.abs(p.vy)) * 0.09;
+        if (p.x - m2 < bx0) bx0 = p.x - m2;
+        if (p.x + m2 > bx1) bx1 = p.x + m2;
+        if (p.y - m2 < by0) by0 = p.y - m2;
+        if (p.y + m2 > by1) by1 = p.y + m2;
         const additive = p.shape === 'trail' || p.shape === 'cross';
         if (additive) fxctx.globalCompositeOperation = 'lighter';
         drawSparkShape(fxctx, p, u, col, alpha);
@@ -1483,14 +1536,17 @@ function mountForge(folium, container, ctx) {
       if (p.y > p.groundY) { p.y = p.groundY; p.vy *= -0.15; p.vx *= 0.6; }
       const u = p.age / p.life;
       const a = Math.pow(1 - u, 1.2);
-      const [r, g, b] = p.color;
       const sz = p.size * (1 - u * 0.4);
+      if (p.x - sz * 3 < bx0) bx0 = p.x - sz * 3;
+      if (p.x + sz * 3 > bx1) bx1 = p.x + sz * 3;
+      if (p.y - sz * 3 < by0) by0 = p.y - sz * 3;
+      if (p.y + sz * 3 > by1) by1 = p.y + sz * 3;
       fxctx.save(); fxctx.translate(p.x, p.y); fxctx.rotate(p.rot);
       if (p.dust) {
         fxctx.shadowBlur = 4;
-        fxctx.shadowColor = `rgba(${r},${g},${b},${(a * 0.6).toFixed(3)})`;
+        fxctx.shadowColor = rgbaOf(p.color, a * 0.6);
       }
-      fxctx.fillStyle = `rgba(${r},${g},${b},${a.toFixed(3)})`;
+      fxctx.fillStyle = rgbaOf(p.color, a);
       if (p.vr > 0) {
         fxctx.beginPath(); fxctx.moveTo(-sz, -sz * 0.6); fxctx.lineTo(sz, -sz * 0.3);
         fxctx.lineTo(sz * 0.4, sz); fxctx.closePath(); fxctx.fill();
@@ -1623,12 +1679,21 @@ function mountForge(folium, container, ctx) {
       shakeSpring.x += shakeSpring.vx * h; shakeSpring.y += shakeSpring.vy * h;
     }
     if (reduceMotion()) { shakeSpring.x = shakeSpring.y = shakeSpring.vx = shakeSpring.vy = 0; }
-    stage.style.transform = `translate3d(${shakeSpring.x.toFixed(2)}px,${shakeSpring.y.toFixed(2)}px,0)`;
+    const shakeT = `translate3d(${shakeSpring.x.toFixed(2)}px,${shakeSpring.y.toFixed(2)}px,0)`;
+    if (shakeT !== _lastShake) { _lastShake = shakeT; stage.style.transform = shakeT; }
 
-    applyBloom();
+    // 冲击波 / 地波会铺满画面，这种帧直接走整屏合成
+    const wide = shocks.length > 0 || groundShockAt;
+    const bx = wide || !(bx1 > bx0)
+      ? null
+      : { x0: bx0, y0: by0, x1: bx1, y1: by1, area: (bx1 - bx0) * (by1 - by0) };
+    if (!bx && !wide) return;   // 这一帧什么都没画，连 bloom 都省了
+    applyBloom(bx);
   }
 
   let _lastStageFilter = '';
+  let _lastShake = '';
+  let _lastShowText = '';
   let pausedAt = 0;
 
   let lastSeekProbe = 0;
@@ -1638,11 +1703,13 @@ function mountForge(folium, container, ctx) {
 
     if (paused && pausedAt && !ctx.staticMode) now = pausedAt;
     const showText = ctx.getDisplay ? ctx.getDisplay().showText : true;
-    stage.style.opacity = showText ? '1' : '0';
+    const showVal = showText ? '1' : '0';
+    if (showVal !== _lastShowText) { _lastShowText = showVal; stage.style.opacity = showVal; }
     const paint = showText;
 
     if (!ctx.staticMode && Math.abs(lyricTime - lastSeekProbe) > 0.3) {
       wordNodes.forEach(n => {
+        n._settled = false;
         n.fallDebrisFired = false; n.fallDustFired = false; n.fallDustBurst2 = false; n.fallHidden = false;
         const t = (timeSec - n.w.start) / Math.max(0.001, n.w.end - n.w.start);
         if (t >= 1) {
@@ -1662,7 +1729,10 @@ function mountForge(folium, container, ctx) {
       if (sinceLineStart >= 0 && sinceLineStart < 0.32 && !reduceMotion()) {
         const u = sinceLineStart / 0.32;
         const pulse = Math.sin(u * Math.PI);
-        desired = `brightness(${(1 + pulse * 0.18).toFixed(3)})`;
+        // 量化到 0.02：这个 filter 加在整个文字层上，每改一次就是整层重新光栅化，
+        // 半像素级的变化没必要写进去（19 次 → 8 次左右）。
+        const q = Math.round((1 + pulse * 0.18) / 0.02) * 0.02;
+        desired = q === 1 ? '' : `brightness(${q.toFixed(2)})`;
       }
       if (desired !== _lastStageFilter) {
         _lastStageFilter = desired;
@@ -1679,12 +1749,33 @@ function mountForge(folium, container, ctx) {
         if (st > 0 && (st < 1 || timeSec - n.w.start < LATE_STRIKE)) strikeN++;
       }
     }
+
+    // 击打量测前置：一帧最多 3 个词同时击打，若在写完本帧 transform 之后逐个
+    // getBoundingClientRect，就是 3 次强制同步布局——而且正好落在粒子爆发这一帧。
+    // 改成写样式之前一次性读完；量到的 rect 顺带留给锈烂阶段的碎屑/尘埃复用。
+    if (!paused && paint && strikeN > 0) {
+      let left = STRIKE_PER_FRAME, measured = 0;
+      for (const n of wordNodes) {
+        if (n.struck) continue;
+        const st = (timeSec - n.w.start) / Math.max(0.001, n.w.end - n.w.start);
+        const fresh = st > 0 && (st < 1 || timeSec - n.w.start < LATE_STRIKE);
+        if (!fresh && !n._queued) continue;
+        if (left <= 0) break;
+        left--;
+        const r = n.holder.getBoundingClientRect();
+        if (!containerRect) containerRect = container.getBoundingClientRect();
+        n._rect = { left: r.left, top: r.top, width: r.width, height: r.height };
+      }
+    }
     const frameBudget = (isFinite(currentLineDur) && currentLineDur < 2) ? 700 : FRAME_SPARK_BUDGET;
     const sparkBudget = strikeN > 1 ? frameBudget / Math.min(strikeN, STRIKE_PER_FRAME) : Infinity;
     let strikeLeft = STRIKE_PER_FRAME;
 
     wordNodes.forEach(n => {
       const { w } = n;
+      // 稳态早退：字已经烧完、碎裂播完、弹簧归位之后，这一段每帧算的 30 多个量
+      // 与写出的 10 个样式全是常量。直接跳过，CSS 侧一帧都不再碰。
+      if (n._settled) return;
       const cache = n._cache || (n._cache = {});
       const setStyle = (el, prop, val, key) => {
         if (!paint || cache[key] === val) return;
@@ -1731,17 +1822,22 @@ function mountForge(folium, container, ctx) {
       const tossWeight = w.isFirst || w.strong ? 1.2 : w.isLast ? 1.05 : 1.0;
       let tossY = 0;
       if (!noToss) {
-        if (sinceStart >= -T_RISE && sinceStart < 0) {
-          const u = (sinceStart + T_RISE) / T_RISE;
-          const ease = 1 - Math.pow(1 - u, 3);
-          tossY = TOSS_DOWN * tossWeight * (1 - ease);
-        } else if (sinceStart >= 0) {
+        if (sinceStart >= 0) {
           const v0 = TOSS_V0 * tossWeight;
           const tEnd = 2 * v0 / TOSS_G;
           if (sinceStart <= tEnd) {
             const y = -v0 * sinceStart + 0.5 * TOSS_G * sinceStart * sinceStart;
             if (y < 0) tossY = y;
           }
+        } else {
+          // 开唱前从下方 TOSS_DOWN 处升起。窗口起点取「建行时刻」与「理论起点」中较晚的：
+          // 没建出来的时间段无从动画，硬用理论起点会让字先在原位出现、到 -T_RISE 那一帧
+          // 再向下瞬移一整段——看起来就是原地蹦了一下。压缩到可用时长就从下方连贯升起。
+          const riseStart = Math.max(lineBuiltSec, w.start - T_RISE);
+          const riseSpan = Math.max(0.12, w.start - riseStart);
+          const u = clamp((timeSec - riseStart) / riseSpan, 0, 1);
+          const ease = 1 - Math.pow(1 - u, 3);
+          tossY = TOSS_DOWN * tossWeight * (1 - ease);
         }
       }
       n.tossY = tossY;
@@ -1838,22 +1934,30 @@ function mountForge(folium, container, ctx) {
       }
 
       setVar(n.holder, '--heatColor', heatColor, 'hc');
-      setStyle(n.face, 'opacity', face.toFixed(3), 'fo');
+      setStyle(n.face, 'opacity', q2(face), 'fo');
       if (rustU > 0) { specPos = 0; specBright = 1; specContrast = 1; }
-      const bgPos = `0 0, 0 0, ${(specPos + highlightOffset).toFixed(1)}px 0, 0 0`;
-      const filterVal = `drop-shadow(0 1px 0 rgba(0,0,0,.85)) brightness(${specBright.toFixed(3)}) contrast(${specContrast.toFixed(3)})`;
+      const bgPos = `0 0, 0 0, ${Math.round((specPos + highlightOffset) / 6) * 6}px 0, 0 0`;
+      const filterVal = `drop-shadow(0 1px 0 rgba(0,0,0,.85)) brightness(${q2(specBright)}) contrast(${q2(specContrast)})`;
       setStyle(n.face, 'backgroundPosition', bgPos, 'bg');
       setStyle(n.face, 'filter', filterVal, 'ft');
-      setStyle(n.rust, 'opacity', rustOpacity.toFixed(3), 'ro');
-      setStyle(n.edge, 'opacity', edge.toFixed(3), 'eo');
+      setStyle(n.rust, 'opacity', q2(rustOpacity), 'ro');
+      setStyle(n.edge, 'opacity', q2(edge), 'eo');
       setStyle(n.edge, 'color', edgeColor, 'ec');
-      setStyle(n.ghost, 'opacity', ghost1.toFixed(3), 'g1');
-      setStyle(n.ghost2, 'opacity', ghost2.toFixed(3), 'g2');
+      setStyle(n.ghost, 'opacity', q2(ghost1), 'g1');
+      setStyle(n.ghost2, 'opacity', q2(ghost2), 'g2');
       setStyle(n.heat, 'color', heatColor, 'hec');
-      setStyle(n.heat, 'opacity', clamp(heat, 0, 1).toFixed(3), 'heo');
-      setStyle(n.glow, 'opacity', clamp(glow, 0, 1).toFixed(3), 'go');
+      setStyle(n.heat, 'opacity', q2(clamp(heat, 0, 1)), 'heo');
+      setStyle(n.glow, 'opacity', q2(clamp(glow, 0, 1)), 'go');
 
       if (passed && n.strikeAt && !ctx.staticMode) applyWordFall(n, sinceEnd, now, paint);
+
+      // 火烧完 + 碎裂播完 + 弹簧归位 → 打稳态标记，之后整帧跳过这个字
+      if (paint && passed && !n._queued && sinceEnd > curDecay.head + curDecay.tail + 40
+        && shakeMag <= 1.5
+        && Math.abs(n.strain.x - baseScale) < 0.01 && Math.abs(n.strain.v) < 0.2
+        && Math.abs(n.lift.x) < 0.02 && Math.abs(n.lift.v) < 0.2) {
+        n._settled = true;
+      }
     });
   }
 
@@ -1963,6 +2067,7 @@ function mountForge(folium, container, ctx) {
 
         shakeSpring.x = shakeSpring.y = shakeSpring.vx = shakeSpring.vy = 0;
         stage.style.transform = 'translate3d(0,0,0)';
+        _lastShake = 'translate3d(0,0,0)';
       }
       return;
     }
