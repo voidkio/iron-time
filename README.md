@@ -58,6 +58,7 @@ https://github.com/user-attachments/assets/591874f4-9072-4b96-ad9b-4797b3014e1b
 | | 环境余烬 `ambient` | 开 / 关 | 开 |
 | | 句首上抛动画 `firstToss` | 开 / 关 | 开 |
 | 排版 | 整体上移 `vlift` | -10 ~ 20 %屏高 | 8 |
+| | 字号倍率 `fscale` | 0.6 ~ 1.6 | 1.00 |
 | 配色 | 配色 `palette` | 标准锻热 / 白热极限 / 冷淬 | 标准锻热 |
 | 安全 | 减少动态 `reduce` | 开 / 关 | 关 |
 | | 高频闪光限制 `flashLimit` | 开 / 关 | 关 |

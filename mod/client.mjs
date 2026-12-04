@@ -38,6 +38,7 @@ const SETTINGS = [
   { key: 'ambient', type: 'boolean', label: G('环境余烬', 'Ambient embers'), group: G('真实度 / REALISM', 'REALISM'), defaultValue: true },
   { key: 'firstToss', type: 'boolean', label: G('句首上抛动画', 'Lead word toss'), group: G('真实度 / REALISM', 'REALISM'), defaultValue: true },
   { key: 'vlift', type: 'number', label: G('整体上移（%屏高）', 'Vertical lift (% height)'), group: G('排版 / LAYOUT', 'LAYOUT'), min: -10, max: 20, step: 1, defaultValue: 8 },
+  { key: 'fscale', type: 'number', label: G('字号倍率', 'Font scale'), group: G('排版 / LAYOUT', 'LAYOUT'), min: 0.6, max: 1.6, step: 0.05, defaultValue: 1 },
   { key: 'palette', type: 'select', label: G('配色', 'Thermal profile'),    group: G('配色 / THERMAL PROFILE', 'THERMAL PROFILE'),
     options: [
       { value: 'standard', label: G('标准锻热', 'Standard forge') },
@@ -844,7 +845,8 @@ function mountForge(folium, container, ctx) {
       return nodes;
     }
     const fontScale = ctx.getDisplay ? ctx.getDisplay().lyricsFontScale : 1;
-    const fontSize = fontPlan(layout, W, H, fontScale);
+    const userScale = Number.isFinite(S.fscale) && S.fscale > 0 ? S.fscale : 1;
+    const fontSize = fontPlan(layout, W, H, (Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1) * userScale);
     const spacing = computePartitaSpacing(layout);
     const faceBg = FACE_BG.replace('__RUST__', rustTexUrl());
     const rustBg = RUST_BG.replace('__RUST__', rustTexUrl());
