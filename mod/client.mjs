@@ -37,6 +37,7 @@ const SETTINGS = [
   { key: 'bloomStrength', type: 'number', label: G('Bloom 强度', 'Bloom strength'), group: G('真实度 / REALISM', 'REALISM'), min: 0, max: 1.5, step: 0.01, defaultValue: 0.75 },
   { key: 'ambient', type: 'boolean', label: G('环境余烬', 'Ambient embers'), group: G('真实度 / REALISM', 'REALISM'), defaultValue: true },
   { key: 'firstToss', type: 'boolean', label: G('句首上抛动画', 'Lead word toss'), group: G('真实度 / REALISM', 'REALISM'), defaultValue: true },
+  { key: 'vlift', type: 'number', label: G('整体上移（%屏高）', 'Vertical lift (% height)'), group: G('排版 / LAYOUT', 'LAYOUT'), min: -10, max: 20, step: 1, defaultValue: 8 },
   { key: 'palette', type: 'select', label: G('配色', 'Thermal profile'),    group: G('配色 / THERMAL PROFILE', 'THERMAL PROFILE'),
     options: [
       { value: 'standard', label: G('标准锻热', 'Standard forge') },
@@ -487,6 +488,44 @@ function measureOverlapFit(area, line) {
   return Math.max(MIN_FIT, ratio * FIT_SLACK);
 }
 
+// ---- 字号自适应 ----
+// 设计字号仍按「容器宽 × 5.5%」给（40~72px 的绝对区间保住观感），再按本行真正要占的
+// 宽高做等比收缩：行数由字数决定之后，16 个字会拆成 8 行、2 个字只有 1 行，若一律用设计
+// 字号，长句必然顶出画面。这里先解析式算一遍（不用量 DOM、不用渲染第二遍），渲染完再按
+// 真实几何复核一次兜底。只缩不涨，所以短句不会被撑大，句子之间也不会忽大忽小。
+const FS_DESIGN_W = 0.055;
+const FS_DESIGN_MIN = 40;
+const FS_DESIGN_MAX = 72;
+const ROW_EXTRA = 18;      // 每行除字高外的固定开销：padding .2rem×2 + marginBottom .6rem
+const FS_FLOOR_K = 0.42;   // 最多缩到设计字号的 42%
+const FS_FIT_SLACK = 0.94; // 留 6% 给行旋转、上抛越顶与字体重心偏移
+
+function fontPlan(layout, W, H, fontScale) {
+  const d = layout.densityScale || 1;
+  // 宿主没给 lyricsFontScale 时按 1 处理：以前直接乘 undefined 会得到 NaN，
+  // font-size 写进去是非法值被忽略，字号就退化成继承值了。
+  const fs0 = (Number.isFinite(fontScale) && fontScale > 0) ? fontScale : 1;
+  const design = clamp(W * FS_DESIGN_W * d, FS_DESIGN_MIN * d, FS_DESIGN_MAX * d) * fs0;
+  const rows = Math.max(1, layout.rows ? layout.rows.length : 1);
+  // 可用区域 = 文字舞台（min(70vh,容器高)）减 area 上下 2rem padding
+  const availH = Math.max(60, Math.min(H * 0.70, H) - 32) * FS_FIT_SLACK;
+  const availW = Math.max(60, Math.min(W - 32, 1024)) * FS_FIT_SLACK;
+  const fitH = (availH / rows - ROW_EXTRA) / GLOW_LINE_HEIGHT;
+
+  let widest = 0, gapSum = 0;
+  const rowList = layout.rows || [];
+  for (let i = 0; i < rowList.length; i++) {
+    const row = rowList[i];
+    if (row._chars == null) {
+      row._chars = Array.from(row.words.map(w => w.text).join('').replace(/\s+/g, '')).length;
+      row._gaps = Math.max(0, row.words.length - 1) * 12.8; // WORD_GAP = 0.8rem
+    }
+    if (row._chars > widest) { widest = row._chars; gapSum = row._gaps; }
+  }
+  const fitW = widest > 0 ? Math.max(12, availW - gapSum - 16) / (widest * 1.06) : Infinity;
+  return Math.max(design * FS_FLOOR_K, Math.min(design, fitH, fitW));
+}
+
 function computePartitaSpacing(layout) {
   return layout.rows.map(row => ({
     wordMargins: row.words.map(() => WORD_GAP),
@@ -611,6 +650,7 @@ function mountForge(folium, container, ctx) {
     shakeSpring.x = shakeSpring.y = shakeSpring.vx = shakeSpring.vy = 0;
     renderedLineIndex = -2;
     buildCurrent(!!withEntry);
+    applyLift();
 
     syncLateLine(pausedAt || performance.now());
     staticPainted = -999;
@@ -718,6 +758,18 @@ function mountForge(folium, container, ctx) {
     inner.style.cssText = 'position:relative;display:flex;flex-direction:column;align-items:center;justify-content:flex-start';
     area.appendChild(line); line.appendChild(column); column.appendChild(inner);
     box.appendChild(area);
+    applyLift();
+  }
+
+  // 整块文字上移：area 本来就是 position:relative 的 flex 项，给个 top 只是把它画高一点，
+  // 不参与布局计算（量高用的 clientHeight / offsetHeight 不变），也不会像 transform 那样
+  // 新建层叠上下文——文字层里那些 mix-blend-mode:screen 的辉光还要和画布上的粒子混合。
+  // 上移幅度按 area 上下留白封顶，避免整块文字被舞台裁掉。
+  function applyLift() {
+    if (!sk.area) return;
+    const pct = clamp(typeof S.vlift === 'number' ? S.vlift : 0, -10, 20);
+    const px = clamp(-H * pct / 100, -H * 0.13, H * 0.04);
+    sk.area.style.top = Math.abs(px) < 0.5 ? '' : `${px.toFixed(1)}px`;
   }
 
   function ensureRow(ri) {
@@ -792,9 +844,7 @@ function mountForge(folium, container, ctx) {
       return nodes;
     }
     const fontScale = ctx.getDisplay ? ctx.getDisplay().lyricsFontScale : 1;
-    const fit = layout._overlapFit != null ? layout._overlapFit : 1;
-    const d = layout.densityScale * fit;
-    const fontSize = clamp(W * 0.055 * d * fontScale, 40 * d * fontScale, 72 * d * fontScale);
+    const fontSize = fontPlan(layout, W, H, fontScale);
     const spacing = computePartitaSpacing(layout);
     const faceBg = FACE_BG.replace('__RUST__', rustTexUrl());
     const rustBg = RUST_BG.replace('__RUST__', rustTexUrl());
@@ -961,32 +1011,22 @@ function mountForge(folium, container, ctx) {
     currentLayout = idx >= 0 ? getLayout(ctx.lines[idx], idx) : null;
     wordNodes.length = 0;
     if (!currentLayout) return;
-    let preNodes = null;
-    if (currentLayout._overlapFit == null) {
-      preNodes = renderLayout(currentLayout, currentBox, false);
+    // 只渲染这一遍。以前为了「先量出要不要缩字号」会再建一整行 DOM（等于每换一句都全量
+    // 重排两次），现在字号由 fontPlan 解析式给出，渲染完直接在已有节点上改 fontSize 复核。
+    wordNodes.push(...renderLayout(currentLayout, currentBox, withEntry));
+    if (wordNodes.length) {
       const area = currentBox.firstChild;
-      const line = area && area.querySelector ? area.querySelector('[data-overlap-fit-line]') : null;
-      const fit = (area && line) ? measureOverlapFit(area, line) : 1;
-      currentLayout._overlapFit = fit < 0.995 ? fit : 1;
-      if (preNodes && preNodes.length) {
-        if (currentLayout._overlapFit !== 1) {
-          const fs0 = ctx.getDisplay ? ctx.getDisplay().lyricsFontScale : 1;
-          const dd = currentLayout.densityScale * currentLayout._overlapFit;
-          const fs = clamp(W * 0.055 * dd * fs0, 40 * dd * fs0, 72 * dd * fs0);
-          for (let i = 0; i < preNodes.length; i++) preNodes[i].holder.style.fontSize = `${fs}px`;
-        }
-        if (withEntry && !reduceMotion() && currentLayout.rows) {
-          const entryEnergy = currentLayout._energy != null ? currentLayout._energy : 1;
-          for (const row of currentLayout.rows) {
-            const entryY = (-30 - row.rowIndex * 6) * entryEnergy;
-            row._entrySpring = { x: entryY, v: 0, k: 180, c: 22 };
-            row._entryActive = true;
-            if (row._el) row._el.style.transform = `translate3d(${row.rowX}px,${(row.rowY + entryY).toFixed(2)}px,0) rotate(${row.rowRotate}deg)`;
-          }
+      const lineEl = area && area.querySelector ? area.querySelector('[data-overlap-fit-line]') : null;
+      const need = (area && lineEl) ? measureOverlapFit(area, lineEl) : 1;
+      if (need < 0.995) {
+        const fs1 = Math.max(10, (wordNodes[0].fontPx || 60) * need);
+        const px = `${fs1.toFixed(2)}px`;
+        for (let i = 0; i < wordNodes.length; i++) {
+          wordNodes[i].holder.style.fontSize = px;
+          wordNodes[i].fontPx = fs1;
         }
       }
     }
-    wordNodes.push(...(preNodes || renderLayout(currentLayout, currentBox, withEntry)));
     paintSig = paintSigOf(fontStack, fontWeight);
   }
 
@@ -2098,6 +2138,7 @@ function mountForge(folium, container, ctx) {
     _lastStageFilter = ''; stage.style.filter = '';
     updateVignette();
     layoutCache.clear();
+    applyLift();
     renderedLineIndex = -2; buildCurrent(false);
     const now = performance.now();
     syncLateLine(pausedAt || now);
@@ -2212,7 +2253,7 @@ function mountForge(folium, container, ctx) {
   if (typeof document !== 'undefined' && document.fonts && document.fonts.ready) {
     document.fonts.ready.then(() => {
       if (disposed) return;
-      for (const layout of layoutCache.values()) layout._overlapFit = null;
+      // 字体真正加载完成后字宽会变，重建一遍并按新几何复核字号
       renderedLineIndex = -2;
       const now = performance.now();
       buildCurrent(false);
