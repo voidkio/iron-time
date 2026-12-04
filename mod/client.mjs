@@ -662,10 +662,11 @@ function mountForge(folium, container, ctx) {
   function paintSigOf(stack, weight) {
     const disp = ctx.getDisplay ? ctx.getDisplay() : {};
     const li = renderedLineIndex >= 0 && ctx.lines ? ctx.lines[renderedLineIndex] : null;
+    const sKeys = Object.keys(DEFAULTS).map(k => S[k]).join(',');
     return [
       renderedLineIndex, li ? li.fullText : '', li ? li.startTime : '',
       disp.lyricsFontScale, disp.showText, themeForFont.animationIntensity,
-      S.glow, S.vig, S.palette, weight, stack, W, H, ctx.seed,
+      sKeys, weight, stack, W, H, ctx.seed,
     ].join('|');
   }
 
