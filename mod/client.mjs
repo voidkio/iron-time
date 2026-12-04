@@ -508,9 +508,11 @@ const FS_FIT_SLACK = 0.94; // 留 6% 给行旋转、上抛越顶与字体重心�
 const FS_BLOCK_TARGET = 0.55;
 
 let _songKey = '', _songRatio = 1;
-function songFontRatio(W, H, fs0) {
-  const lines = ctx.lines || [];
-  if (!lines.length) return 1;
+// 注意：这是模块级函数，拿不到 mount 里的 ctx。全曲字幕必须由调用方传进来——
+// 之前在模块顶层直接读 ctx.lines，游戏里会抛「ctx is not defined」，而探针页因为
+// 把 ctx 放在全局词法作用域里，反而替它兜住了这个错误。
+function songFontRatio(lines, W, H, fs0) {
+  if (!Array.isArray(lines) || !lines.length) return 1;
   // 缓存键：尺寸、倍率、句数、总字数。全曲扫一遍是 O(句数)，但只在换尺寸/换设置时算。
   let sum = 0;
   for (let i = 0; i < lines.length; i++) {
@@ -548,12 +550,12 @@ function songFontRatio(W, H, fs0) {
   return _songRatio;
 }
 
-function fontPlan(layout, W, H, fontScale) {
+function fontPlan(layout, W, H, fontScale, lines) {
   // 宿主没给 lyricsFontScale 时按 1 处理：以前直接乘 undefined 会得到 NaN，
   // font-size 写进去是非法值被忽略，字号就退化成继承值了。
   const fs0 = (Number.isFinite(fontScale) && fontScale > 0) ? fontScale : 1;
   const design = clamp(W * FS_DESIGN_W, FS_DESIGN_MIN, FS_DESIGN_MAX) * fs0;
-  return Math.max(design * FS_FLOOR_K, design * songFontRatio(W, H, fs0));
+  return Math.max(design * FS_FLOOR_K, design * songFontRatio(lines, W, H, fs0));
 }
 
 function computePartitaSpacing(layout) {
@@ -875,7 +877,7 @@ function mountForge(folium, container, ctx) {
     }
     const fontScale = ctx.getDisplay ? ctx.getDisplay().lyricsFontScale : 1;
     const userScale = Number.isFinite(S.fscale) && S.fscale > 0 ? S.fscale : 1;
-    const fontSize = fontPlan(layout, W, H, (Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1) * userScale);
+    const fontSize = fontPlan(layout, W, H, (Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1) * userScale, ctx.lines);
     const fontJitter = clamp(Number.isFinite(S.fjitter) ? S.fjitter : 0, 0, 0.5);
     const spacing = computePartitaSpacing(layout);
     const faceBg = FACE_BG.replace('__RUST__', rustTexUrl());
